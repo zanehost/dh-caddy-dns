@@ -2,6 +2,8 @@ module github.com/zanehost/dh-caddy-dns
 
 go 1.25
 
+retract v0.1.0 // Uses the deprecated DreamHost legacy API; legacy API keys no longer work.
+
 require (
 	github.com/caddyserver/caddy/v2 v2.10.2
 	github.com/libdns/libdns v1.1.0
