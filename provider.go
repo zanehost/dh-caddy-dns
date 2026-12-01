@@ -2,14 +2,19 @@
 // with the libdns interfaces for DreamHost, and the Caddy DNS provider
 // module that wraps it.
 //
-// DreamHost API notes that shape this implementation:
-//   - The API is command-based (dns-list_records, dns-add_record,
-//     dns-remove_record). There is no update command: changing a record
-//     means removing it and adding a new one.
-//   - Records cannot be listed per zone; dns-list_records returns every
-//     record on the account and each row names its owning zone.
+// It uses the DreamHost API v1 (https://developers.dreamhost.com/). Notes
+// that shape this implementation:
+//   - Writes are asynchronous: each create, update, or delete returns a
+//     task, and DreamHost applies changes in batches that can take several
+//     minutes. Each method submits all of its changes first, then polls
+//     all their tasks until they finish before returning.
+//   - Existing records are identified for update and delete by the exact
+//     canonical value the API returns when listing, never a reconstructed
+//     one, so every write is preceded by a listing.
 //   - TTLs are not configurable. TTL values on input records are ignored,
 //     and records read back report a TTL of 0 (meaning "unknown" in libdns).
+//   - MX records can be read but not yet written through the API.
+//   - Records managed by DreamHost (isProtected) cannot be changed.
 package dreamhost
 
 import (
@@ -17,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/libdns/libdns"
 )
@@ -24,213 +30,236 @@ import (
 // Provider implements the libdns interfaces for DreamHost,
 // and is also the Caddy module (see caddy.go).
 type Provider struct {
-	// APIKey is a DreamHost API key with access to the
-	// dns-list_records, dns-add_record, and dns-remove_record
-	// functions. Create one at https://panel.dreamhost.com/?tree=home.api
+	// APIKey is a DreamHost API key with the dns:read and dns:write
+	// permissions. Create one at https://panel.dreamhost.com/?tree=api.dashboard
+	// (keys for the legacy DreamHost API do not work).
 	APIKey string `json:"api_key,omitempty"`
 
-	// APIURL optionally overrides the DreamHost API endpoint
-	// (default https://api.dreamhost.com/). Mainly useful for testing.
+	// APIURL optionally overrides the DreamHost API base URL
+	// (default https://api.dreamhost.com). Mainly useful for testing.
 	APIURL string `json:"api_url,omitempty"`
 
-	// The DreamHost API applies account-wide rate limits and has no
-	// transactional semantics, so mutations are serialized.
+	// pollInterval is the initial delay between task status checks.
+	pollInterval time.Duration
+
+	// Every write lists the zone first to find canonical record values,
+	// so writes are serialized to keep that listing current.
 	mu sync.Mutex
 }
 
-const recordComment = "managed by Caddy via libdns"
-
-// trimZone normalizes a libdns zone (which has a trailing dot) to the
-// DreamHost form (no trailing dot).
-func trimZone(zone string) string {
+// apiZone converts a libdns zone (with a trailing dot) to the API's form.
+func apiZone(zone string) string {
 	return strings.TrimSuffix(zone, ".")
-}
-
-// inZone reports whether a DreamHost record row belongs to zone
-// (DreamHost form, no trailing dot).
-func inZone(rec dnsRecord, zone string) bool {
-	return rec.Record == zone || strings.HasSuffix(rec.Record, "."+zone)
-}
-
-// toLibdns converts a DreamHost record row to a libdns record.
-func toLibdns(rec dnsRecord, zone string) libdns.Record {
-	rr := libdns.RR{
-		Name: libdns.RelativeName(rec.Record, trimZone(zone)),
-		Type: rec.Type,
-		Data: rec.Value,
-		// DreamHost does not expose TTLs; 0 means unknown.
-	}
-	if parsed, err := rr.Parse(); err == nil {
-		return parsed
-	}
-	return rr
-}
-
-// fqdn returns the fully-qualified record name in DreamHost form
-// (no trailing dot) for a libdns record name relative to zone.
-func fqdn(name, zone string) string {
-	abs := libdns.AbsoluteName(name, zone)
-	return strings.TrimSuffix(abs, ".")
 }
 
 // GetRecords lists all the records in the zone.
 func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
-	all, err := p.listRecords(ctx)
+	existing, err := p.listRecords(ctx, apiZone(zone))
 	if err != nil {
 		return nil, err
 	}
-	z := trimZone(zone)
-	var records []libdns.Record
-	for _, rec := range all {
-		if inZone(rec, z) {
-			records = append(records, toLibdns(rec, zone))
+	records := make([]libdns.Record, 0, len(existing))
+	for _, rec := range existing {
+		records = append(records, toLibdns(rec))
+	}
+	return records, nil
+}
+
+// AppendRecords adds records to the zone. Records that already exist are
+// left as they are and are included in the returned records.
+func (p *Provider) AppendRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	existing, err := p.listRecords(ctx, apiZone(zone))
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[recordKey]bool, len(existing))
+	for _, rec := range existing {
+		present[keyOf(toLibdns(rec), zone)] = true
+	}
+
+	var writes []writeRecord
+	for _, rec := range records {
+		k := keyOf(rec, zone)
+		if present[k] {
+			continue
+		}
+		w, err := toWrite(rec, zone)
+		if err != nil {
+			return nil, err
+		}
+		writes = append(writes, w)
+		present[k] = true
+	}
+
+	if len(writes) > 0 {
+		tasks, err := p.createRecords(ctx, apiZone(zone), writes)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.waitTasks(ctx, tasks); err != nil {
+			return nil, err
 		}
 	}
 	return records, nil
 }
 
-// AppendRecords adds records to the zone. It returns the records that were added.
-func (p *Provider) AppendRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	var added []libdns.Record
-	for _, rec := range records {
-		rr := rec.RR()
-		name := fqdn(rr.Name, zone)
-		err := p.addRecord(ctx, name, rr.Type, rr.Data, recordComment)
-		if err != nil && !isAlreadyExists(err) {
-			return added, fmt.Errorf("adding %s %s: %w", rr.Type, name, err)
-		}
-		added = append(added, rec)
-	}
-	return added, nil
-}
-
-// SetRecords sets the records in the zone, either by updating existing
-// records or creating new ones. For each unique (name, type) pair in the
-// input, any existing editable records of that name and type are replaced
-// with exactly the given records. DreamHost has no update operation, so
-// this is implemented as remove-then-add.
+// SetRecords makes the given records the only records of their (name, type)
+// pairs in the zone. Records of other names and types are untouched.
+// Existing records are changed in place where possible, so a replaced
+// value is never briefly absent.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	all, err := p.listRecords(ctx)
+	existing, err := p.listRecords(ctx, apiZone(zone))
 	if err != nil {
 		return nil, err
 	}
-	z := trimZone(zone)
 
-	// Group desired values by (fqdn, type).
-	type key struct{ name, typ string }
-	desired := make(map[key][]string)
-	for _, rec := range records {
-		rr := rec.RR()
-		k := key{fqdn(rr.Name, zone), rr.Type}
-		desired[k] = append(desired[k], rr.Data)
+	type nameType struct{ name, typ string }
+	type group struct {
+		desired  []libdns.Record
+		wantKeys map[recordKey]bool
+		current  []apiRecord
 	}
-
-	// Remove existing editable records of the same name and type whose
-	// value is not among the desired ones.
-	existing := make(map[key]map[string]bool) // values already present
-	for _, rec := range all {
-		if !inZone(rec, z) {
-			continue
-		}
-		k := key{rec.Record, rec.Type}
-		want, ok := desired[k]
+	groups := make(map[nameType]*group)
+	var order []nameType
+	for _, rec := range records {
+		k := keyOf(rec, zone)
+		nt := nameType{k.name, k.typ}
+		g, ok := groups[nt]
 		if !ok {
-			continue
+			g = &group{wantKeys: make(map[recordKey]bool)}
+			groups[nt] = g
+			order = append(order, nt)
 		}
-		if contains(want, rec.Value) {
-			if existing[k] == nil {
-				existing[k] = make(map[string]bool)
-			}
-			existing[k][rec.Value] = true
-			continue
+		if !g.wantKeys[k] {
+			g.desired = append(g.desired, rec)
+			g.wantKeys[k] = true
 		}
-		if rec.Editable == "0" {
-			return nil, fmt.Errorf("record %s %s %q exists but is not editable", rec.Type, rec.Record, rec.Value)
-		}
-		if err := p.removeRecord(ctx, rec.Record, rec.Type, rec.Value); err != nil && !isNoSuchRecord(err) {
-			return nil, fmt.Errorf("removing %s %s: %w", rec.Type, rec.Record, err)
+	}
+	for _, rec := range existing {
+		k := keyOf(toLibdns(rec), zone)
+		if g, ok := groups[nameType{k.name, k.typ}]; ok {
+			g.current = append(g.current, rec)
 		}
 	}
 
-	// Add desired values that are not already present.
-	var set []libdns.Record
-	for _, rec := range records {
-		rr := rec.RR()
-		k := key{fqdn(rr.Name, zone), rr.Type}
-		if existing[k][rr.Data] {
-			set = append(set, rec)
-			continue
+	z := apiZone(zone)
+	var tasks []task
+	for _, nt := range order {
+		g := groups[nt]
+
+		have := make(map[recordKey]bool)
+		var unwanted []apiRecord
+		for _, rec := range g.current {
+			k := keyOf(toLibdns(rec), zone)
+			if g.wantKeys[k] {
+				have[k] = true
+				continue
+			}
+			if rec.IsProtected {
+				return nil, fmt.Errorf("%s record %s=%q is managed by DreamHost and cannot be replaced", rec.Type, rec.Name, rec.Value)
+			}
+			unwanted = append(unwanted, rec)
 		}
-		err := p.addRecord(ctx, k.name, rr.Type, rr.Data, recordComment)
-		if err != nil && !isAlreadyExists(err) {
-			return set, fmt.Errorf("adding %s %s: %w", rr.Type, k.name, err)
+		var missing []writeRecord
+		for _, rec := range g.desired {
+			if have[keyOf(rec, zone)] {
+				continue
+			}
+			w, err := toWrite(rec, zone)
+			if err != nil {
+				return nil, err
+			}
+			missing = append(missing, w)
 		}
-		set = append(set, rec)
+
+		for len(unwanted) > 0 && len(missing) > 0 {
+			t, err := p.updateRecord(ctx, z, unwanted[0].ident(), missing[0])
+			if err != nil {
+				return nil, fmt.Errorf("updating %s %s: %w", nt.typ, nt.name, err)
+			}
+			tasks = append(tasks, t)
+			unwanted, missing = unwanted[1:], missing[1:]
+		}
+		for _, rec := range unwanted {
+			t, err := p.deleteRecord(ctx, z, rec.ident())
+			if err != nil {
+				if isAPIErrorCode(err, "dns_record_not_found") {
+					continue
+				}
+				return nil, fmt.Errorf("deleting %s %s: %w", nt.typ, nt.name, err)
+			}
+			tasks = append(tasks, t)
+		}
+		if len(missing) > 0 {
+			ts, err := p.createRecords(ctx, z, missing)
+			if err != nil {
+				return nil, fmt.Errorf("creating %s %s: %w", nt.typ, nt.name, err)
+			}
+			tasks = append(tasks, ts...)
+		}
 	}
-	return set, nil
+	if err := p.waitTasks(ctx, tasks); err != nil {
+		return nil, err
+	}
+	return records, nil
 }
 
-// DeleteRecords deletes the records from the zone. Records with an empty
-// Data field match all records of that name and type. It returns the
-// records that were deleted.
+// DeleteRecords deletes the records from the zone. An empty type or data
+// on an input record matches any type or data. Records that do not exist
+// are skipped. It returns the records that were deleted.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	existing, err := p.listRecords(ctx, apiZone(zone))
+	if err != nil {
+		return nil, err
+	}
+
+	z := apiZone(zone)
 	var deleted []libdns.Record
-	var all []dnsRecord // fetched lazily, only if a wildcard delete needs it
-
+	var tasks []task
+	done := make(map[recordIdent]bool)
 	for _, rec := range records {
-		rr := rec.RR()
-		name := fqdn(rr.Name, zone)
+		filter := keyOf(rec, zone)
+		wildcard := filter.typ == "" || filter.data == ""
 
-		if rr.Data != "" {
-			err := p.removeRecord(ctx, name, rr.Type, rr.Data)
-			if err != nil && !isNoSuchRecord(err) {
-				return deleted, fmt.Errorf("removing %s %s: %w", rr.Type, name, err)
-			}
-			if err == nil {
-				deleted = append(deleted, rec)
-			}
-			continue
-		}
-
-		if all == nil {
-			var err error
-			all, err = p.listRecords(ctx)
-			if err != nil {
-				return deleted, err
-			}
-		}
-		for _, existing := range all {
-			if existing.Record != name || existing.Type != rr.Type || existing.Editable == "0" {
+		for _, ex := range existing {
+			if done[ex.ident()] {
 				continue
 			}
-			err := p.removeRecord(ctx, existing.Record, existing.Type, existing.Value)
-			if err != nil && !isNoSuchRecord(err) {
-				return deleted, fmt.Errorf("removing %s %s: %w", rr.Type, name, err)
+			libRec := toLibdns(ex)
+			if !matches(keyOf(libRec, zone), filter) {
+				continue
 			}
-			if err == nil {
-				deleted = append(deleted, toLibdns(existing, zone))
+			if ex.IsProtected {
+				if wildcard {
+					continue
+				}
+				return deleted, fmt.Errorf("%s record %s=%q is managed by DreamHost and cannot be deleted", ex.Type, ex.Name, ex.Value)
 			}
+			t, err := p.deleteRecord(ctx, z, ex.ident())
+			done[ex.ident()] = true
+			if err != nil {
+				if isAPIErrorCode(err, "dns_record_not_found") {
+					continue
+				}
+				return nil, fmt.Errorf("deleting %s %s: %w", ex.Type, ex.Name, err)
+			}
+			tasks = append(tasks, t)
+			deleted = append(deleted, libRec)
 		}
+	}
+	if err := p.waitTasks(ctx, tasks); err != nil {
+		return nil, err
 	}
 	return deleted, nil
-}
-
-func contains(values []string, v string) bool {
-	for _, x := range values {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 // Interface guards
