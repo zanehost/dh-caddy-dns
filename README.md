@@ -7,9 +7,7 @@ for wildcard or internal certificates.
 
 It uses the current [DreamHost API](https://developers.dreamhost.com/) (`/v1`) and
 implements the [libdns](https://github.com/libdns/libdns) 1.x interfaces that modern
-Caddy requires. It replaces the unmaintained
-[caddy-dns/dreamhost](https://github.com/caddy-dns/dreamhost) module, which targets the
-deprecated legacy API.
+Caddy requires.
 
 Unofficial personal project, not affiliated with DreamHost.
 
